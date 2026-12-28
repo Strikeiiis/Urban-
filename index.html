@@ -1,0 +1,413 @@
+<!DOCTYPE html>
+<html lang="sv">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Ödefinnaren</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+:root{--bg:#17201b;--panel:#202c25;--line:#354539;--text:#eef1e8;--dim:#a9b6a8;--acc:#e0a43a}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--text);font:15px/1.4 system-ui,sans-serif}
+body{display:flex;flex-direction:column;height:100dvh}
+header{display:flex;gap:6px;padding:calc(8px + env(safe-area-inset-top)) 8px 8px;flex-wrap:wrap;align-items:center}
+button,select{font:inherit;color:var(--text);background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+button{cursor:pointer}
+button.on,button.main{background:var(--acc);border-color:var(--acc);color:#1b1405;font-weight:600}
+button:disabled{opacity:.5}
+#map{flex:1 1 55%;min-height:220px;background:#2a3830}
+#tools{display:flex;gap:6px;padding:8px;flex-wrap:wrap}
+#status{padding:0 10px 6px;color:var(--dim);font-size:13px;white-space:pre-line}
+#chips{display:flex;gap:6px;overflow-x:auto;padding:0 8px 8px;flex:none}
+#chips button{white-space:nowrap;font-size:13px;padding:5px 10px;opacity:.45}
+#chips button.sel{opacity:1}
+#list{flex:1 1 45%;overflow:auto;padding:0 8px calc(16px + env(safe-area-inset-bottom));min-height:0}
+.card{background:var(--panel);border:1px solid var(--line);border-left:5px solid var(--c);border-radius:8px;padding:8px 10px;margin-bottom:8px}
+.card b{display:block}
+.meta{color:var(--dim);font-size:13px}
+.acts{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
+.acts a,.acts button,.pop a{font-size:13px;padding:4px 8px;border-radius:6px;border:1px solid var(--line);color:var(--text);text-decoration:none;background:transparent}
+.pop a{display:inline-block;margin:4px 4px 0 0;color:#1d4d35;border-color:#9ab}
+details{font-size:13px;color:var(--dim);padding:6px 2px}
+</style>
+</head>
+<body>
+<header>
+  <button id="gps" class="main">📍 Min position</button>
+  <button id="here">Sök här</button>
+  <select id="radius" aria-label="Sökradie">
+    <option value="3">3 km</option><option value="10">10 km</option>
+    <option value="20">20 km</option><option value="30" selected>30 km (3 mil)</option>
+  </select>
+</header>
+<div id="map"></div>
+<div id="tools">
+  <button data-base="topo" class="on">Karta</button>
+  <button data-base="sat">Satellit</button>
+  <button id="lidar">LiDAR-lutning</button>
+  <button id="raa">Alla lämningar</button>
+  <button id="scan">🔎 Skanna LiDAR här</button>
+</div>
+<div id="status">Startar…</div>
+<div id="chips"></div>
+<div id="list">
+  <div id="cards"></div>
+  <details>
+    <summary>Innan du ger dig ut</summary>
+    <p>Allemansrätten gäller inte tomter eller byggnader. Gå aldrig in i ett hus utan ägarens lov, även om det ser övergivet ut.</p>
+    <p>Fornlämningar är skyddade: titta, men gräv inte, flytta inget och använd inte metalldetektor utan tillstånd.</p>
+    <p>Se upp för öppna brunnar, källare, gruvhål och rasfärdiga tak. Gå gärna två och säg vart ni ska.</p>
+    <p>Källor: © OpenStreetMap-bidragsgivare, Riksantikvarieämbetet, Skogsstyrelsen, Lantmäteriet (Min karta), Esri.</p>
+  </details>
+</div>
+
+<script id="core">
+// Ren logik utan DOM, så att den går att testa separat.
+const CATS={
+  torp:{n:"Torp & husgrunder",c:"#e0a43a",s:5},
+  ruin:{n:"Ödehus & ruiner",c:"#e8664a",s:6},
+  ind:{n:"Gruvor & industri",c:"#6fb3d2",s:4},
+  mil:{n:"Militärt & borgar",c:"#9fc46a",s:4},
+  tomt:{n:"Tomtningar & kyrkor",c:"#d8d2b0",s:2},
+  lidar:{n:"LiDAR-kandidater",c:"#c77dff",s:3}
+};
+function classifyRaa(t){
+  t=(t||"").toLowerCase();
+  if(/lägenhetsbebyggelse|husgrund, historisk|bytomt|gårdstomt|^torp|källargrund/.test(t))return "torp";
+  if(/gruv|brott|täkt|kvarn|industri|kalkugn|hytt|sågverk|tegel|glasbruk/.test(t))return "ind";
+  if(/militär|befäst|fästning|skans|värn|bunker|^borg|slott/.test(t))return "mil";
+  if(/tomtning|kyrka|kapell|husgrund/.test(t))return "tomt";
+  return null;
+}
+function classifyOsm(t){
+  if(t.man_made==="adit"||t.man_made==="mineshaft"||/^mine/.test(t.historic||""))return "ind";
+  if(t.military==="bunker"||t["abandoned:military"]||/fort|bunker/.test(t.historic||""))return "mil";
+  if(t["abandoned:industrial"])return "ind";
+  return "ruin";
+}
+function dist(a,b,c,d){
+  const r=Math.PI/180,x=Math.sin((c-a)*r/2)**2+Math.cos(a*r)*Math.cos(c*r)*Math.sin((d-b)*r/2)**2;
+  return 12742000*Math.asin(Math.sqrt(x));
+}
+// WGS84 -> SWEREF 99 TM (Gauss-Krüger), för länkar till Lantmäteriets Min karta.
+function sweref(lat,lon){
+  const a=6378137,f=1/298.257222101,k0=.9996,e2=f*(2-f),n=f/(2-f),r=Math.PI/180;
+  const ah=a/(1+n)*(1+n*n/4+n**4/64);
+  const A=e2,B=(5*e2**2-e2**3)/6,C=(104*e2**3-45*e2**4)/120,D=1237*e2**4/1260;
+  const p=lat*r,dl=(lon-15)*r,s=Math.sin(p);
+  const ps=p-s*Math.cos(p)*(A+B*s**2+C*s**4+D*s**6);
+  const xi=Math.atan(Math.tan(ps)/Math.cos(dl)),et=Math.atanh(Math.cos(ps)*Math.sin(dl));
+  const b=[n/2-2*n*n/3+5*n**3/16+41*n**4/180,13*n*n/48-3*n**3/5+557*n**4/1440,61*n**3/240-103*n**4/140,49561*n**4/161280];
+  let N=xi,E=et;
+  b.forEach((v,i)=>{const j=2*(i+1);N+=v*Math.sin(j*xi)*Math.cosh(j*et);E+=v*Math.cos(j*xi)*Math.sinh(j*et)});
+  return {n:Math.round(k0*ah*N),e:Math.round(k0*ah*E+500000)};
+}
+// Letar små plana ytor med brantare kanter på ALLA fyra sidor (husgrund, källargrop).
+// g = lutning i grader, rad för rad, ca 2 m per pixel.
+function detect(g,w,h,max=25){
+  const I=new Float64Array((w+1)*(h+1));
+  for(let y=0;y<h;y++){let row=0;for(let x=0;x<w;x++){row+=g[y*w+x];I[(y+1)*(w+1)+x+1]=I[y*(w+1)+x+1]+row}}
+  const sum=(x0,y0,x1,y1)=>I[y1*(w+1)+x1]-I[y0*(w+1)+x1]-I[y1*(w+1)+x0]+I[y0*(w+1)+x0];
+  const mean=(x0,y0,x1,y1)=>sum(x0,y0,x1,y1)/((x1-x0)*(y1-y0));
+  const found=[],M=6;
+  for(const [iw,ih] of [[1,1],[2,2],[2,3],[3,2],[3,3],[3,4],[4,3]])
+    for(let y=M;y+ih+M<h;y++)for(let x=M;x+iw+M<w;x++){
+      const inner=mean(x,y,x+iw,y+ih);
+      if(inner>12)continue;
+      let lo=1e9,tot=0;
+      // två möjliga kantlägen per sida: direkt utanför eller en pixel längre ut
+      for(const v of [
+        Math.max(mean(x,y-1,x+iw,y),mean(x,y-2,x+iw,y-1)),
+        Math.max(mean(x,y+ih,x+iw,y+ih+1),mean(x,y+ih+1,x+iw,y+ih+2)),
+        Math.max(mean(x-1,y,x,y+ih),mean(x-2,y,x-1,y+ih)),
+        Math.max(mean(x+iw,y,x+iw+1,y+ih),mean(x+iw+1,y,x+iw+2,y+ih))]){lo=Math.min(lo,v);tot+=v}
+      if(lo<9||lo-inner<4)continue;
+      const big=sum(x-M,y-M,x+iw+M,y+ih+M),mid=sum(x-3,y-3,x+iw+3,y+ih+3);
+      const ctx=(big-mid)/((iw+2*M)*(ih+2*M)-(iw+6)*(ih+6));
+      if(ctx>11||lo-ctx<4)continue;
+      found.push({x:x+iw/2,y:y+ih/2,score:(tot/4-inner)+(lo-ctx)});
+    }
+  found.sort((a,b)=>b.score-a.score);
+  const keep=[];
+  for(const c of found){
+    if(keep.every(k=>Math.hypot(k.x-c.x,k.y-c.y)>8))keep.push(c);
+    if(keep.length>=max)break;
+  }
+  return keep;
+}
+</script>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const say=t=>$("status").textContent=t;
+const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+if(!window.L){say("Kartbiblioteket kunde inte laddas. Öppna filen i Safari eller Chrome med internet.");throw new Error("Leaflet saknas")}
+
+let center={lat:57.871,lon:11.976},places=[],scanned=[],run=0;
+const hidden=new Set();
+let store={};try{store=JSON.parse(localStorage.getItem("odefinnaren")||"{}")}catch{}
+const save=()=>{try{localStorage.setItem("odefinnaren",JSON.stringify(store))}catch{}};
+
+const map=L.map("map",{preferCanvas:true}).setView([center.lat,center.lon],11);
+const esri=s=>L.tileLayer(`https://server.arcgisonline.com/ArcGIS/rest/services/${s}/MapServer/tile/{z}/{y}/{x}`,{maxZoom:19,attribution:"Esri"});
+const bases={topo:esri("World_Topo_Map"),sat:esri("World_Imagery")};
+bases.topo.addTo(map);
+
+const SLOPE="https://geodata.skogsstyrelsen.se/arcgis/rest/services/Publikt/Lutning_1_0/ImageServer/exportImage";
+function slopeUrl(b,w,h,fn){
+  return SLOPE+"?"+new URLSearchParams({bbox:b.join(","),bboxSR:3857,imageSR:3857,size:w+","+h,format:"png",
+    interpolation:"RSP_BilinearInterpolation",renderingRule:JSON.stringify({rasterFunction:fn}),f:"image"});
+}
+const Slope=L.TileLayer.extend({getTileUrl(c){
+  const R=20037508.342789244,s=2*R/2**c.z,x=-R+c.x*s,y=R-c.y*s;
+  return slopeUrl([x,y-s,x+s,y],256,256,"Lutning_gronskala");
+}});
+const lidar=new Slope("",{minZoom:13,maxZoom:19,opacity:.85,attribution:"Skogsstyrelsen"});
+lidar.on("tileerror",()=>say("LiDAR-lagret svarade inte. Tjänsten kan vara nere eller kräva konto. Använd länken ”Flygfoto 1960” på en plats och byt till terrängskuggning i Min karta."));
+const raaWms=L.tileLayer.wms("https://pub.raa.se/visning/lamningar_v1/wms",{layers:"lamningar_v1:fornlamning,lamningar_v1:mojligfornlamning,lamningar_v1:ovrkulthistlamning",format:"image/png",transparent:true,minZoom:12,maxZoom:19,attribution:"RAÄ"});
+const dots=L.layerGroup().addTo(map),ring=L.layerGroup().addTo(map);
+
+document.querySelectorAll("[data-base]").forEach(b=>b.onclick=()=>{
+  Object.values(bases).forEach(l=>map.removeLayer(l));
+  bases[b.dataset.base].addTo(map).bringToBack();
+  document.querySelectorAll("[data-base]").forEach(o=>o.classList.toggle("on",o===b));
+});
+function toggle(btn,layer,minZ){
+  btn.onclick=()=>{
+    const on=!map.hasLayer(layer);
+    on?layer.addTo(map):map.removeLayer(layer);
+    btn.classList.toggle("on",on);
+    if(on&&map.getZoom()<minZ)map.setZoom(minZ);
+  };
+}
+toggle($("lidar"),lidar,15);
+toggle($("raa"),raaWms,13);
+
+async function getJson(url,opts={}){
+  const c=new AbortController(),t=setTimeout(()=>c.abort(),90000);
+  try{
+    const r=await fetch(url,{...opts,signal:c.signal});
+    if(!r.ok)throw new Error("HTTP "+r.status);
+    return await r.json();
+  }finally{clearTimeout(t)}
+}
+const OVERPASS=["https://overpass-api.de/api/interpreter","https://overpass.kumi.systems/api/interpreter"];
+async function overpass(q){
+  let err;
+  for(const u of OVERPASS)try{
+    const j=await getJson(u,{method:"POST",body:new URLSearchParams({data:q})});
+    if(j.remark&&!j.elements.length)throw new Error(j.remark);
+    return j.elements;
+  }catch(e){err=e}
+  throw err;
+}
+
+async function fromOsm(c,r){
+  const a=`(around:${r},${c.lat},${c.lon})`;
+  const q=`[out:json][timeout:80];(
+nwr${a}["building"~"^(ruins|abandoned|disused)$"];
+nwr${a}["ruins"="yes"];
+nwr${a}["historic"~"^(ruins|mine|mine_shaft|fort|bunker)$"];
+nwr${a}["abandoned"="yes"];
+nwr${a}[~"^abandoned:(building|man_made|amenity|industrial|military|tourism|leisure)$"~"."];
+nwr${a}["disused"="yes"]["building"];
+nwr${a}["man_made"~"^(adit|mineshaft)$"];
+nwr${a}["military"="bunker"];
+);out center tags 3000;`;
+  return (await overpass(q)).map(e=>{
+    const t=e.tags||{},p=e.center||e;
+    return {id:`osm-${e.type}-${e.id}`,lat:p.lat,lon:p.lon,cat:classifyOsm(t),
+      name:t.name||(t.man_made?"Gruvöppning":t.military==="bunker"?"Bunker":t.historic==="ruins"||t.building==="ruins"?"Ruin":"Övergiven plats"),
+      type:"OpenStreetMap",desc:t.description||"",url:`https://www.openstreetmap.org/${e.type}/${e.id}`,src:"OSM"};
+  }).filter(p=>p.lat);
+}
+
+const RAA="https://inspire-raa.metria.se/geoserver/Kulturhistoriska_lamningar/ogc/features/v1";
+function midpoint(g){
+  const pts=[];
+  (function walk(c){typeof c?.[0]==="number"?pts.push(c):c?.forEach(walk)})(g?.coordinates);
+  if(!pts.length)return null;
+  let x=0,y=0;pts.forEach(p=>{x+=p[0];y+=p[1]});x/=pts.length;y/=pts.length;
+  return x>40?{lat:x,lon:y}:{lat:y,lon:x};
+}
+function raaPlace(f){
+  const p=f.properties||{},m=midpoint(f.geometry);
+  if(!m)return null;
+  const keys=Object.keys(p),find=re=>{const k=keys.find(k=>re.test(k));return k?p[k]:""};
+  let type=find(/l[aä]mning.*typ|^typ$/i);
+  if(!classifyRaa(type))type=Object.values(p).find(v=>typeof v==="string"&&v.length<60&&classifyRaa(v))||type;
+  const cat=classifyRaa(type);
+  if(!cat)return null;
+  const url=Object.values(p).find(v=>typeof v==="string"&&/^https?:\/\//.test(v))||"";
+  const nr=find(/l[aä]mning.*(nummer|_nr)/i)||find(/raa.*nummer/i);
+  return {id:"raa-"+(p.lamning_uuid||p.id||f.id),...m,cat,name:type+(nr?" · "+nr:""),type:"Riksantikvarieämbetet",
+    desc:String(find(/beskriv/i)||""),url,src:"RAÄ"};
+}
+async function fromRaaOgc(bbox){
+  const cols=(await getJson(RAA+"/collections?f=application%2Fjson")).collections
+    .filter(c=>/lamning/i.test(c.id));
+  const out=[];let cut=false;
+  for(const col of cols){
+    const base=`${RAA}/collections/${encodeURIComponent(col.id)}/items?f=application%2Fgeo%2Bjson&bbox=${bbox.join(",")}`;
+    const sample=(await getJson(base+"&limit=1")).features[0];
+    if(!sample)continue;
+    const key=Object.keys(sample.properties).find(k=>/l[aä]mning.*typ/i.test(k));
+    let filter="";
+    if(key){
+      const like=["Lägenhets%","Husgrund%","Bytomt%","Gruv%","%brott%","%täkt%","Kvarn%","%ndustri%","Kalkugn%","Hytt%","Sågverk%","Militär%","Befäst%","Fäst%","Borg%","Slott%","Tomtning%","Kyrka%"];
+      filter="&filter-lang=cql2-text&filter="+encodeURIComponent(like.map(l=>`${key} LIKE '${l}'`).join(" OR "));
+    }
+    for(let page=0;page<8;page++){
+      let j;
+      try{j=await getJson(`${base}&limit=1000&startIndex=${page*1000}${filter}`)}
+      catch(e){if(!filter||page)throw e;filter="";j=await getJson(`${base}&limit=1000`)}
+      j.features.forEach(f=>{const p=raaPlace(f);if(p)out.push(p)});
+      if(j.features.length<1000)break;
+      if(page===7)cut=true;
+    }
+  }
+  return {out,cut};
+}
+// Reserv: K-samsök, om OGC-tjänsten inte går att nå från webbläsaren.
+async function fromKsamsok(bbox){
+  const out=[];
+  for(const word of ["lägenhetsbebyggelse","husgrund","bytomt","gruva","kvarn","militär"]){
+    const q=`serviceName=kmr and boundingBox=/WGS84 "${bbox.join(" ")}" and text="${word}"`;
+    const r=await fetch("https://kulturarvsdata.se/ksamsok/api?"+new URLSearchParams({method:"search",query:q,recordSchema:"presentation",hitsPerPage:500}));
+    if(!r.ok)throw new Error("HTTP "+r.status);
+    const doc=new DOMParser().parseFromString(await r.text(),"text/xml");
+    for(const rec of doc.getElementsByTagName("*")){
+      if(rec.localName!=="record")continue;
+      const all=[...rec.getElementsByTagName("*")],get=n=>all.find(e=>e.localName===n)?.textContent.trim()||"";
+      const [lon,lat]=get("coordinates").split(/[ ,]+/).map(Number);
+      if(!lat||!lon)continue;
+      const label=get("itemLabel")||word,id=get("id")||get("entityUri");
+      out.push({id:"ks-"+(id||lat+","+lon),lat,lon,cat:classifyRaa(word)||"torp",name:label,type:"K-samsök ("+word+")",
+        desc:get("description"),url:/^http/.test(id)?id:"",src:"RAÄ"});
+    }
+  }
+  if(!out.length)throw new Error("inga träffar");
+  return {out,cut:false};
+}
+
+async function search(){
+  const mine=++run,km=+$("radius").value,r=km*1000,c={...center};
+  ring.clearLayers();
+  const circle=L.circle([c.lat,c.lon],{radius:r,color:"#e0a43a",fill:false,weight:2,interactive:false}).addTo(ring);
+  L.circleMarker([c.lat,c.lon],{radius:7,color:"#fff",fillColor:"#2b7fff",fillOpacity:1}).addTo(ring);
+  map.fitBounds(circle.getBounds());
+  const dy=r/111320,dx=dy/Math.cos(c.lat*Math.PI/180),bbox=[c.lon-dx,c.lat-dy,c.lon+dx,c.lat+dy].map(v=>+v.toFixed(5));
+  places=[];render();
+  const notes=[],state={osm:"hämtar…",raa:"hämtar…"};
+  const show=()=>mine===run&&say([`OpenStreetMap: ${state.osm} · RAÄ: ${state.raa}`,...notes].join("\n"));
+  show();
+  const add=list=>{
+    if(mine!==run)return 0;
+    const seen=new Set(places.map(p=>p.id));
+    const fresh=list.filter(p=>!seen.has(p.id)&&seen.add(p.id)&&(p.d=dist(c.lat,c.lon,p.lat,p.lon))<=r);
+    places.push(...fresh);render();return fresh.length;
+  };
+  await Promise.all([
+    fromOsm(c,r).then(l=>state.osm=add(l)+" platser",e=>state.osm="misslyckades ("+e.message+")").then(show),
+    fromRaaOgc(bbox).catch(e=>{notes.push("RAÄ:s första tjänst svarade inte ("+e.message+"), provar reserven.");show();return fromKsamsok(bbox)})
+      .then(x=>{state.raa=add(x.out)+" platser";if(x.cut)notes.push("RAÄ-listan är kapad. Välj mindre radie.")},
+            ()=>{state.raa="misslyckades";notes.push("Tryck ”Alla lämningar” för att ändå se dem i kartan.")}).then(show)
+  ]);
+}
+
+const score=p=>(CATS[p.cat].s+(p.src==="OSM"?1:0))-p.d/8000;
+function links(p){
+  const s=sweref(p.lat,p.lon),gm=`https://www.google.com/maps/dir/?api=1&destination=${p.lat},${p.lon}`;
+  const mk=`https://minkarta.lantmateriet.se/plats/3006/v1.0/?e=${s.e}&n=${s.n}&z=12&mapprofile=flygbild1960&background=4&boundaries=false`;
+  const a=(u,t)=>`<a href="${esc(u)}" target="_blank" rel="noopener">${t}</a>`;
+  return a(gm,"Vägbeskrivning")+a(mk,"Flygfoto 1960")+(/^https?:/.test(p.url)?a(p.url,"Info"):"");
+}
+function showPlace(p){
+  map.setView([p.lat,p.lon],17);
+  L.popup().setLatLng([p.lat,p.lon]).setContent(`<div class="pop"><b>${esc(p.name)}</b><br>${esc(p.desc.slice(0,280))}<br>${links(p)}</div>`).openOn(map);
+}
+function render(){
+  const all=[...scanned,...places].filter(p=>!hidden.has(p.cat));
+  all.sort((a,b)=>(!!store[b.id]?.fav-!!store[a.id]?.fav)||score(b)-score(a));
+  dots.clearLayers();
+  all.forEach(p=>L.circleMarker([p.lat,p.lon],{radius:p.cat==="lidar"?9:6,color:store[p.id]?.seen?"#666":"#111",weight:1,fillColor:CATS[p.cat].c,fillOpacity:store[p.id]?.seen?.35:.95}).on("click",()=>showPlace(p)).addTo(dots));
+  $("cards").innerHTML=all.slice(0,150).map((p,i)=>`<div class="card" style="--c:${CATS[p.cat].c}">
+<b>${store[p.id]?.fav?"★ ":""}${esc(p.name)}</b>
+<div class="meta">${(p.d/1000).toFixed(1)} km · ${CATS[p.cat].n} · ${esc(p.type)}${store[p.id]?.seen?" · besökt":""}</div>
+<div class="acts"><button data-i="${i}" data-a="show">Visa</button>${links(p)}
+<button data-i="${i}" data-a="fav">★</button><button data-i="${i}" data-a="seen">✓ Besökt</button></div></div>`).join("")
+    +(all.length>150?`<p class="meta">Visar 150 av ${all.length}. Resten finns i kartan.</p>`:"");
+  $("cards").querySelectorAll("button").forEach(b=>b.onclick=()=>{
+    const p=all[+b.dataset.i],a=b.dataset.a;
+    if(a==="show"){showPlace(p);$("map").scrollIntoView();return}
+    const s=store[p.id]||(store[p.id]={});s[a]=!s[a];save();render();
+  });
+}
+$("chips").innerHTML=Object.entries(CATS).map(([k,v])=>`<button class="sel" data-k="${k}" style="border-color:${v.c}">${v.n}</button>`).join("");
+$("chips").querySelectorAll("button").forEach(b=>b.onclick=()=>{
+  const k=b.dataset.k;hidden.has(k)?hidden.delete(k):hidden.add(k);
+  b.classList.toggle("sel",!hidden.has(k));render();
+});
+
+const merc=(lat,lon)=>{const p=L.CRS.EPSG3857.project(L.latLng(lat,lon));return [p.x,p.y]};
+async function scan(){
+  if(map.getZoom()<16){map.setZoom(16);say("Zoomade in. Flytta kartan över skog eller äng och tryck på skanna igen.");return}
+  const bd=map.getBounds(),[x0,y0]=merc(bd.getSouth(),bd.getWest()),[x1,y1]=merc(bd.getNorth(),bd.getEast());
+  const mpp=2/Math.cos(map.getCenter().lat*Math.PI/180),w=Math.round((x1-x0)/mpp),h=Math.round((y1-y0)/mpp);
+  if(w>900||h>900){say("Området är för stort. Zooma in mer.");return}
+  $("scan").disabled=true;say("Skannar höjddata…");
+  try{
+    const img=new Image();img.crossOrigin="anonymous";
+    await new Promise((ok,no)=>{img.onload=ok;img.onerror=()=>no(new Error("lutningsbilden kunde inte hämtas"));img.src=slopeUrl([x0,y0,x1,y1],w,h,"None")});
+    const cv=document.createElement("canvas");cv.width=w;cv.height=h;
+    const ctx=cv.getContext("2d");ctx.drawImage(img,0,0,w,h);
+    const px=ctx.getImageData(0,0,w,h).data,g=new Float32Array(w*h);
+    let top=0;for(let i=0;i<g.length;i++){g[i]=px[i*4];if(g[i]>top)top=g[i]}
+    if(!top)throw new Error("ingen höjddata här");
+    if(top>95)for(let i=0;i<g.length;i++)g[i]*=90/top;
+    let found=detect(g,w,h,40).map(f=>{
+      const ll=L.CRS.EPSG3857.unproject(L.point(x0+f.x/w*(x1-x0),y1-f.y/h*(y1-y0)));
+      return {lat:ll.lat,lon:ll.lng,score:f.score};
+    });
+    // Sortera bort sådant som ligger vid dagens hus, vägar och vatten.
+    let warn="";
+    try{
+      const b=`(${bd.getSouth()},${bd.getWest()},${bd.getNorth()},${bd.getEast()})`;
+      const near=await overpass(`[out:json][timeout:60];(way["building"]["building"!~"ruins|abandoned"]${b};way["highway"]["highway"!~"path|track|footway"]${b};way["natural"="water"]${b};way["waterway"]${b};);out geom;`);
+      found=found.filter(f=>!near.some(o=>{
+        const lim=o.tags?.building?30:12;
+        return (o.geometry||[]).some((a,i,arr)=>{
+          const z=arr[i+1]||a;
+          for(let t=0;t<=1;t+=.1)if(dist(f.lat,f.lon,a.lat+(z.lat-a.lat)*t,a.lon+(z.lon-a.lon)*t)<lim)return true;
+          return false;
+        });
+      }));
+    }catch{warn=" Kunde inte sortera bort hus och vägar."}
+    const c=map.getCenter();
+    scanned=found.slice(0,20).map((f,i)=>({id:`lidar-${f.lat.toFixed(5)}-${f.lon.toFixed(5)}`,lat:f.lat,lon:f.lon,cat:"lidar",
+      name:"Möjlig grund/grop nr "+(i+1),type:"automatisk tolkning",desc:"Plan yta med kanter runt om. Kan lika gärna vara berg eller en grop. Jämför med LiDAR-lagret och 1960-fotot.",
+      url:"",src:"LiDAR",d:dist(center.lat,center.lon,f.lat,f.lon)}));
+    hidden.delete("lidar");render();
+    say(`${scanned.length} LiDAR-kandidater (lila).${warn}`);
+  }catch(e){say("Skanningen misslyckades: "+e.message)}
+  finally{$("scan").disabled=false}
+}
+$("scan").onclick=scan;
+
+function gps(){
+  if(!navigator.geolocation){say("Ingen positionstjänst. Söker runt Kungälv.");return search()}
+  say("Hämtar din position…");
+  navigator.geolocation.getCurrentPosition(
+    p=>{center={lat:p.coords.latitude,lon:p.coords.longitude};search()},
+    async()=>{await search();$("status").textContent+="\nFick ingen position, så sökningen utgår från kartans startpunkt eller senaste sökningen."},
+    {enableHighAccuracy:true,timeout:10000});
+}
+$("gps").onclick=gps;
+$("here").onclick=()=>{const c=map.getCenter();center={lat:c.lat,lon:c.lng};search()};
+$("radius").onchange=search;
+gps();
+</script>
+</body>
+</html>
